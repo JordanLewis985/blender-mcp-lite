@@ -51,3 +51,7 @@ blender --background --factory-startup --python-exit-code 1 --python tests/smoke
 ```
 
 The test uses a temporary connection file and a factory scene. It drives the actual executable over stdio, checks discovery and scene reads, creates all six shapes, changes transforms and checks invalid edits.
+
+## License
+
+[MIT](LICENSE) © 2026 Jordan Lewis

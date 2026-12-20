@@ -19,6 +19,18 @@ fn tools() -> Value {
     });
     json!([
         {
+            "name":"preview",
+            "description":"Inspect visible geometry as a PNG. Optionally isolate one object by name. Compare after edits.",
+            "inputSchema":{
+                "type":"object","additionalProperties":false,
+                "properties":{
+                    "name":{"type":"string"},
+                    "view":{"type":"string","enum":["iso","front","right","top"]},
+                    "size":{"type":"integer","enum":[256,512,768]}
+                }
+            }
+        },
+        {
             "name":"scene",
             "description":"List 24 objects from offset or inspect one by exact name.",
             "inputSchema":{
@@ -39,7 +51,7 @@ fn tools() -> Value {
 
 fn call(params: &Value) -> Result<Value, String> {
     let name = params["name"].as_str().ok_or("Missing tool")?;
-    if !matches!(name, "scene" | "edit") {
+    if !matches!(name, "scene" | "edit" | "preview") {
         return Err("Unknown tool".into());
     }
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -55,7 +67,8 @@ fn call(params: &Value) -> Result<Value, String> {
     let mut sock =
         TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2))
             .map_err(|_| offline)?;
-    let timeout = Some(Duration::from_secs(10));
+    let preview = name == "preview";
+    let timeout = Some(Duration::from_secs(if preview { 60 } else { 10 }));
     sock.set_read_timeout(timeout).map_err(|_| offline)?;
     sock.set_write_timeout(timeout).map_err(|_| offline)?;
     let request = json!({"key":key,"name":name,"args":args}).to_string();
@@ -66,7 +79,7 @@ fn call(params: &Value) -> Result<Value, String> {
     writeln!(sock, "{request}").map_err(|_| uncertain)?;
     let mut line = String::new();
     BufReader::new(sock)
-        .take(131072)
+        .take(if preview { 4 * 1024 * 1024 } else { 131072 })
         .read_line(&mut line)
         .map_err(|_| uncertain)?;
     let reply: Value = serde_json::from_str(&line).map_err(|_| uncertain)?;
@@ -97,6 +110,9 @@ fn handle(req: Value) -> Option<Value> {
         "ping" => json!({}),
         "tools/list" => json!({"tools":tools()}),
         "tools/call" => match call(p) {
+            Ok(v) if p["name"] == "preview" && v.is_string() => {
+                json!({"content":[{"type":"image","mimeType":"image/png","data":v}]})
+            }
             Ok(v) => json!({"content":[{"type":"text","text":v.to_string()}]}),
             Err(e) => json!({"isError":true,"content":[{"type":"text","text":e}]}),
         },

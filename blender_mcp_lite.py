@@ -1,18 +1,21 @@
 """Blender MCP Lite. Enable to listen, disable to stop."""
+import base64
 import json
 import math
 import os
 from pathlib import Path
 import secrets
 import socket
+import tempfile
 import time
 
 import bpy
+from mathutils import Vector
 
 bl_info = {
     "name": "Blender MCP Lite",
     "blender": (4, 2, 0),
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "category": "Interface",
 }
 
@@ -34,7 +37,11 @@ def inspect_scene(args):
         if not obj:
             raise ValueError("Invalid object name")
         mat = obj.active_material
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        axes = list(zip(*(evaluated.matrix_world @ Vector(c) for c in evaluated.bound_box)))
+        bounds = [[round(fn(axis), 6) for axis in axes] for fn in (min, max)]
         return dict(name=obj.name, type=obj.type, location=list(obj.location),
+                    world_bounds=bounds if obj.type in GEOMETRY else None,
                     rotation=list(map(math.degrees, obj.rotation_euler)), scale=list(obj.scale),
                     rgb=list(mat.diffuse_color[:3]) if mat else None)
     offset = args.get("offset", 0)
@@ -89,6 +96,84 @@ def edit(item):
     return obj.name
 
 
+GEOMETRY = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
+VIEWS = {"iso": (1, -1.5, 1), "front": (0, -1, 0), "right": (1, 0, 0), "top": (0, 0, 1)}
+
+
+def preview(args):
+    size = args.get("size", 512)
+    view = args.get("view", "iso")
+    if (set(args) - {"size", "view", "name"} or type(size) is not int
+            or size not in (256, 512, 768) or view not in VIEWS):
+        raise ValueError("Expected iso/front/right/top and size 256/512/768")
+    if "name" in args and not isinstance(args["name"], str):
+        raise ValueError("Expected object name")
+    if bpy.app.is_job_running("RENDER"):
+        raise ValueError("Blender already rendering")
+
+    source = bpy.context.scene
+    graph = bpy.context.evaluated_depsgraph_get()
+    objects = [o for o in bpy.context.view_layer.objects if o.visible_get()
+               and o.type in GEOMETRY
+               and not o.hide_render and ("name" not in args or o.name == args["name"])]
+    if not objects:
+        raise ValueError("No matching visible geometry")
+
+    # Fit the evaluated world-space bounds in camera coordinates.
+    rotation = (-Vector(VIEWS[view])).to_track_quat("-Z", "Y")
+    inverse = rotation.inverted().to_matrix().to_4x4()
+    lo, hi = [math.inf] * 3, [-math.inf] * 3
+    for obj in objects:
+        evaluated = obj.evaluated_get(graph)
+        transform = inverse @ evaluated.matrix_world
+        for corner in evaluated.bound_box:
+            for i, value in enumerate(transform @ Vector(corner)):
+                lo[i], hi[i] = min(lo[i], value), max(hi[i], value)
+
+    # A separate scene keeps the user's camera, output path and shading intact.
+    scene = bpy.data.scenes.new("MCP Preview")
+    camera = data = None
+    try:
+        scene.frame_set(source.frame_current, subframe=source.frame_subframe)
+        for obj in objects:
+            scene.collection.objects.link(obj)
+        data = bpy.data.cameras.new("MCP Preview")
+        camera = bpy.data.objects.new("MCP Preview", data)
+        scene.collection.objects.link(camera)
+        scene.camera = camera
+        data.type = "ORTHO"
+        data.ortho_scale = 1.12 * max(hi[0]-lo[0], hi[1]-lo[1], 0.001)
+        distance = max(data.ortho_scale, 1)
+        data.clip_end = hi[2] - lo[2] + 2 * distance
+        camera.rotation_euler = rotation.to_euler()
+        center = (Vector(lo) + Vector(hi)) / 2
+        center.z = hi[2] + distance
+        camera.location = rotation @ center
+        render = scene.render
+        render.engine = "BLENDER_WORKBENCH"
+        render.resolution_x = render.resolution_y = size
+        render.resolution_percentage = 100
+        render.image_settings.file_format = "PNG"
+        render.image_settings.color_mode = "RGB"
+        scene.view_settings.view_transform = "Standard"
+        shading = scene.display.shading
+        shading.light = "STUDIO"
+        shading.color_type = "MATERIAL"
+        shading.show_cavity = True
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "preview.png"
+            if "FINISHED" not in bpy.ops.render.render(scene=scene.name):
+                raise ValueError("Preview cancelled")
+            bpy.data.images["Render Result"].save_render(str(path), scene=scene)
+            return base64.b64encode(path.read_bytes()).decode("ascii")
+    finally:
+        bpy.data.scenes.remove(scene)
+        if camera:
+            bpy.data.objects.remove(camera, do_unlink=True)
+        if data:
+            bpy.data.cameras.remove(data)
+
+
 def dispatch(req):
     if not isinstance(req, dict) or req.get("key") != key:
         raise ValueError("Unauthorized")
@@ -97,6 +182,8 @@ def dispatch(req):
         raise ValueError("Expected arguments object")
     if req["name"] == "scene":
         return inspect_scene(args)
+    if req["name"] == "preview":
+        return preview(args)
     if req["name"] != "edit" or set(args) != {"items"}:
         raise ValueError("Expected edit items")
     items = args["items"]
